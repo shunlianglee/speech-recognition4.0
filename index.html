@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>語音控制 ESP32 小車（GitHub Pages 版）</title>
+<script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+<style>
+  :root{
+    --bg:#0b1020; --card:#131a33; --muted:#9fb0d1; --text:#e8eeff; --accent:#6aa2ff;
+    --ok:#2ecc71; --bad:#e74c3c; --idle:#7f8db3;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:radial-gradient(1200px 600px at 50% -150px, #162046 0%, var(--bg) 55%);color:var(--text);
+       font-family:system-ui, Arial, sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center}
+  .wrap{width:min(900px,94vw);background:var(--card);border-radius:16px;box-shadow:0 12px 35px rgba(0,0,0,.35);padding:24px}
+  h1{margin:0 0 12px;color:var(--accent);font-size:28px;text-align:center}
+  .row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:10px 0}
+  label{font-size:14px;color:var(--muted)}
+  input[type=text]{flex:1;min-width:260px;padding:12px 14px;border-radius:10px;border:1px solid #26325f;background:#0f1530;color:var(--text);outline:none}
+  button{padding:12px 16px;border:none;border-radius:12px;font-weight:700;cursor:pointer;transition:transform .06s ease}
+  button:active{transform:translateY(1px)}
+  .btn{background:#0f1530;color:var(--text);border:1px solid #26325f}
+  .btnStart{background:var(--ok);color:#08130c}
+  .btnStop{background:#f1c40f;color:#2e2606}
+  .badge{padding:4px 8px;border-radius:999px;font-size:12px;background:#0f1530;border:1px solid #26325f}
+  .status{display:flex;gap:8px;align-items:center}
+  .dot{width:10px;height:10px;border-radius:50%}
+  .dot.idle{background:var(--idle)}
+  .dot.ok{background:var(--ok)}
+  .dot.bad{background:var(--bad)}
+  #statusText{font-size:16px}
+  #lastCmd{font-size:18px;color:#9fffb2}
+  .log{margin-top:10px;background:#0f1530;border:1px solid #26325f;border-radius:10px;padding:10px;height:160px;overflow:auto;
+       font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;font-size:12px;line-height:1.4}
+  .hint{font-size:12px;color:#cbd6ff}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>語音控制 ESP32 小車（可動態主題）</h1>
+
+    <!-- 連線狀態 -->
+    <div class="row">
+      <span class="badge" id="brokerBadge">Broker: 初始化中…</span>
+      <span class="status"><span id="dot" class="dot idle"></span><span id="statusText">尚未連線</span></span>
+      <span class="hint">（GitHub Pages 會自動用 WSS）</span>
+    </div>
+
+    <!-- 主題與連線控制 -->
+    <div class="row">
+      <label for="mqttTopic">MQTT 主題：</label>
+      <input type="text" id="mqttTopic" placeholder="例如：esp32/car/control" />
+      <button class="btn" id="connectBtn">連接 / 重新連線</button>
+      <button class="btn" id="saveBtn">儲存主題</button>
+    </div>
+
+    <!-- 語音控制 -->
+    <div class="row">
+      <button class="btnStart" id="startBtn">開始語音辨識</button>
+      <button class="btnStop" id="stopBtn">停止語音辨識</button>
+      <span class="hint">可說「前進/後退/左轉/右轉/停車」或英文 forward/backward/left/right/stop</span>
+    </div>
+
+    <div class="row">
+      <div id="status">狀態：尚未開始</div>
+    </div>
+    <div class="row">
+      <div id="command">最後指令：<span id="lastCmd">無</span></div>
+    </div>
+
+    <div class="log" id="log"></div>
+  </div>
+
+<script>
+  // ====== 工具 ======
+  const $ = (id) => document.getElementById(id);
+  const logEl = $('log'), dotEl = $('dot'), statusText = $('statusText'), brokerBadge = $('brokerBadge');
+  function log(msg){ const t=new Date().toLocaleTimeString(); logEl.textContent+=`[${t}] ${msg}\n`; logEl.scrollTop=logEl.scrollHeight; }
+  function setConn(text, mode='idle'){ statusText.textContent=text; dotEl.className='dot '+mode; }
+  function persisted(key, def=''){ return localStorage.getItem(key) ?? def; }
+
+  // ====== 端點自動選擇（HTTPS→WSS、HTTP→WS） ======
+  const WS_URL = (location.protocol === 'https:' ? 'wss://mqttgo.io:8084/mqtt'
+                                                 : 'ws://mqttgo.io:8000/mqtt');
+  brokerBadge.textContent = 'Broker: ' + WS_URL;
+
+  // ====== MQTT 連線 ======
+  let client = null;
+  function connect(){
+    const topic = $('mqttTopic').value.trim();
+    if(!topic){ alert('請先輸入主題'); $('mqttTopic').focus(); return; }
+
+    if(client){ try{ client.end(true); }catch(e){} client=null; }
+
+    const clientId = 'voicecar_' + Math.random().toString(16).slice(2,10);
+    const options = {
+      clientId,
+      clean: true,
+      keepalive: 60,
+      reconnectPeriod: 2000,   // 自動重連間隔 2s
+      connectTimeout: 10_000,  // 連線逾時 10s
+    };
+
+    setConn('連線中…', 'idle');
+    log('嘗試連線：' + WS_URL);
+
+    client = mqtt.connect(WS_URL, options);
+
+    client.on('connect', () => {
+      setConn(`已連線（${clientId}）`, 'ok');
+      log('✅ 連線成功');
+    });
+    client.on('reconnect', () => {
+      setConn('重新連線中…', 'idle');
+      log('… 正在嘗試重新連線');
+    });
+    client.on('close', () => {
+      setConn('連線關閉', 'bad');
+      log('❌ 連線關閉');
+    });
+    client.on('error', (err) => {
+      setConn('錯誤：' + (err?.message || err), 'bad');
+      log('⚠️ 連線錯誤：' + (err?.message || err));
+    });
+  }
+
+  // ====== 發佈指令 ======
+  function publishCmd(cmd){
+    const topic = $('mqttTopic').value.trim();
+    if(!topic){ alert('請先輸入主題'); $('mqttTopic').focus(); return; }
+    if(!client || client.disconnected){ alert('尚未連線到 Broker，請先連線'); return; }
+    client.publish(topic, cmd, { qos:0, retain:false }, (err) => {
+      if(err){ log(`❌ 發佈失敗：topic="${topic}", payload="${cmd}"`); }
+      else   { log(`➡️ 已發佈：topic="${topic}", payload="${cmd}"`); }
+    });
+  }
+
+  // ====== 語音辨識 ======
+  let recognition = null;
+  let recognizing = false;
+
+  if (!('webkitSpeechRecognition' in window) && !('SpeechRecognition' in window)) {
+    alert('你的瀏覽器不支援語音辨識，建議使用 Chrome。');
+  } else {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = false;
+    recognition.lang = 'zh-TW';
+
+    recognition.onstart = () => {
+      recognizing = true;
+      $('status').textContent = '狀態：語音辨識中…';
+    };
+    recognition.onend = () => {
+      recognizing = false;
+      $('status').textContent = '狀態：語音辨識已停止';
+    };
+    recognition.onerror = (e) => {
+      log('語音辨識錯誤：' + (e?.error || e));
+    };
+    recognition.onresult = (event) => {
+      const lastIndex = event.results.length - 1;
+      const transcript = event.results[lastIndex][0].transcript.trim().toLowerCase();
+      $('lastCmd').textContent = transcript;
+
+      // 關鍵字對應
+      let cmd = null;
+      if (transcript.includes('前進') || transcript.includes('forward')) cmd = '1';
+      else if (transcript.includes('後退') || transcript.includes('backward')) cmd = '2';
+      else if (transcript.includes('右轉') || transcript.includes('right')) cmd = '3';
+      else if (transcript.includes('左轉') || transcript.includes('left')) cmd = '4';
+      else if (transcript.includes('停車') || transcript.includes('stop')) cmd = '0';
+
+      if (cmd !== null) publishCmd(cmd);
+    };
+  }
+
+  // ====== 事件繫結 ======
+  $('connectBtn').addEventListener('click', connect);
+  $('saveBtn').addEventListener('click', () => {
+    localStorage.setItem('voicecar_topic', $('mqttTopic').value.trim());
+    log('💾 已儲存主題');
+  });
+  $('startBtn').addEventListener('click', () => {
+    if(recognition && !recognizing) recognition.start();
+  });
+  $('stopBtn').addEventListener('click', () => {
+    if(recognition && recognizing) recognition.stop();
+  });
+
+  // ====== 載入時帶入上次主題並自動嘗試連一次 ======
+  $('mqttTopic').value = persisted('voicecar_topic', 'esp32/car/control');
+  // 預設自動嘗試連線（可視需要關閉）
+  connect();
+
+  // ====== 離開頁面時可選擇送出停止（避免小車持續動作） ======
+  window.addEventListener('beforeunload', () => {
+    try {
+      if(client && !client.disconnected){
+        const topic = $('mqttTopic').value.trim();
+        if(topic) client.publish(topic, '0', { qos:0, retain:false });
+      }
+    } catch(e){}
+  });
+</script>
+</body>
+</html>
